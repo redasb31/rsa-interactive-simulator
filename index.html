@@ -1,0 +1,1614 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RSA Interactive Simulator (Deep Dive)</title>
+
+    <!-- Tailwind (CDN) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Needed for import maps to work reliably across browsers -->
+    <script
+      async
+      src="https://unpkg.com/es-module-shims@1.10.0/dist/es-module-shims.js"
+    ></script>
+
+    <!-- Import map: ensure ALL libs share the SAME React instance -->
+    <script type="importmap">
+      {
+        "imports": {
+          "react": "https://esm.sh/react@18.2.0?dev",
+          "react-dom/client": "https://esm.sh/react-dom@18.2.0/client?dev",
+          "framer-motion": "https://esm.sh/framer-motion@10.16.4?external=react,react-dom",
+          "lucide-react": "https://esm.sh/lucide-react@0.460.0?external=react"
+        }
+      }
+    </script>
+
+    <!-- Babel Standalone (in-browser JSX transpile) -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  </head>
+
+  <body class="bg-gray-50">
+    <div id="root"></div>
+
+    <!-- JSX compiled in-browser, runs as a module -->
+    <script type="text/babel" data-type="module" data-presets="react">
+      import React, { useEffect, useMemo, useRef, useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import {
+        Lock,
+        Unlock,
+        User,
+        Send,
+        Info,
+        Key,
+        AlertCircle,
+        Shield,
+        Network,
+        Binary,
+        Calculator,
+        Sigma,
+        Hash,
+        Play,
+      } from "lucide-react";
+
+      import { motion, AnimatePresence } from "framer-motion";
+
+      /**
+       * RSA Education App (single-file React component)
+       * - Uses BigInt for mathematically-correct RSA arithmetic.
+       * - Message encoding is: UTF-8 bytes -> HEX string -> ONE integer (BigInt), not per-char.
+       * - Shows both the raw integer and the Z_n representative (raw mod n) if needed.
+       * - Adds deeper math: gcd, modular inverse, Euler theorem, square-and-multiply.
+       * - Uses a “Public Network” router that broadcasts packets.
+       * - Network box expands to fit nodes + notes (no clipping).
+       */
+
+      // ------------------------------
+      // BigInt helpers
+      // ------------------------------
+
+      const absBI = (x) => (x < 0n ? -x : x);
+
+      function gcd(a, b) {
+        a = absBI(a);
+        b = absBI(b);
+        while (b !== 0n) {
+          const t = a % b;
+          a = b;
+          b = t;
+        }
+        return a;
+      }
+
+      function egcd(a, b) {
+        // Returns [g, x, y] s.t. a*x + b*y = g = gcd(a,b)
+        let old_r = a,
+          r = b;
+        let old_s = 1n,
+          s = 0n;
+        let old_t = 0n,
+          t = 1n;
+
+        while (r !== 0n) {
+          const q = old_r / r;
+          [old_r, r] = [r, old_r - q * r];
+          [old_s, s] = [s, old_s - q * s];
+          [old_t, t] = [t, old_t - q * t];
+        }
+        return [old_r, old_s, old_t];
+      }
+
+      function modInv(e, mod) {
+        const [g, x] = egcd(e, mod);
+        if (g !== 1n && g !== -1n) return null;
+        return ((x % mod) + mod) % mod;
+      }
+
+      function modPow(base, exp, mod) {
+        // square-and-multiply
+        if (mod === 1n) return 0n;
+        let b = ((base % mod) + mod) % mod;
+        let e = exp;
+        let result = 1n;
+        while (e > 0n) {
+          if (e & 1n) result = (result * b) % mod;
+          b = (b * b) % mod;
+          e >>= 1n;
+        }
+        return result;
+      }
+
+      function bitLength(n) {
+        let x = n;
+        let bits = 0;
+        while (x > 0n) {
+          x >>= 1n;
+          bits++;
+        }
+        return bits;
+      }
+
+      function toHexBigInt(n) {
+        const sign = n < 0n ? "-" : "";
+        const x = n < 0n ? -n : n;
+        return sign + "0x" + x.toString(16);
+      }
+
+      function groupHex(hex, group = 2) {
+        const clean = hex.replace(/^0x/i, "");
+        const padded =
+          clean.length % group === 0
+            ? clean
+            : "0".repeat(group - (clean.length % group)) + clean;
+        const chunks = [];
+        for (let i = 0; i < padded.length; i += group)
+          chunks.push(padded.slice(i, i + group));
+        return chunks.join(" ");
+      }
+
+      // ------------------------------
+      // Encoding helpers: UTF-8 bytes -> HEX -> BigInt
+      // ------------------------------
+
+      function utf8ToBytes(str) {
+        return new TextEncoder().encode(str);
+      }
+
+      function bytesToHex(bytes) {
+        return Array.from(bytes)
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+      }
+
+      function safeBigIntFromHex(hex) {
+        const clean = hex.trim().replace(/^0x/i, "");
+        if (!clean) return 0n;
+        return BigInt("0x" + clean);
+      }
+
+      // ------------------------------
+      // Tiny UI helpers
+      // ------------------------------
+
+      const Card = ({ title, icon: Icon, children, className = "" }) => (
+        <div
+          className={`rounded-2xl border border-gray-200 bg-white shadow-sm ${className}`}
+        >
+          <div className="flex items-center gap-2 border-b border-gray-100 px-5 py-4">
+            {Icon ? <Icon className="h-5 w-5 text-gray-700" /> : null}
+            <div className="text-sm font-semibold text-gray-900">{title}</div>
+          </div>
+          <div className="px-5 py-4">{children}</div>
+        </div>
+      );
+
+      const Pill = ({ children, tone = "gray" }) => {
+        const tones = {
+          gray: "bg-gray-100 text-gray-800 border-gray-200",
+          blue: "bg-blue-50 text-blue-800 border-blue-200",
+          green: "bg-green-50 text-green-800 border-green-200",
+          red: "bg-red-50 text-red-800 border-red-200",
+          yellow: "bg-yellow-50 text-yellow-800 border-yellow-200",
+          purple: "bg-purple-50 text-purple-800 border-purple-200",
+        };
+        return (
+          <span
+            className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium ${
+              tones[tone] || tones.gray
+            }`}
+          >
+            {children}
+          </span>
+        );
+      };
+
+      const Mono = ({ children, className = "" }) => (
+        <div className={`font-mono text-sm text-gray-900 ${className}`}>
+          {children}
+        </div>
+      );
+
+      const Divider = () => <div className="my-3 h-px w-full bg-gray-100" />;
+
+      // ------------------------------
+      // Main component
+      // ------------------------------
+
+      const RSAEducationApp = () => {
+        const [step, setStep] = useState(0);
+        const [message, setMessage] = useState("HELLO");
+        const [selectedPerson, setSelectedPerson] = useState(null);
+        const [showConcepts, setShowConcepts] = useState(false);
+
+        // Math panel active by default
+        const [showMathDetails, setShowMathDetails] = useState(true);
+
+        const [encodingMode, setEncodingMode] = useState("raw"); // raw | modn | hashmodn
+
+        const YOUTUBE_URL = "https://www.youtube.com/watch?v=hm8s6FAc4pg";
+
+        // --- RSA parameters (demo-sized, NOT secure) ---
+        const p = 896717n;
+        const q = 549863n;
+        const n = p * q;
+        const phi = (p - 1n) * (q - 1n);
+        const e = 65537n;
+        const d = 266513779457n;
+
+        // --- Message encoding: UTF-8 bytes -> hex -> ONE integer ---
+        const bytes = useMemo(() => utf8ToBytes(message), [message]);
+        const hex = useMemo(() => bytesToHex(bytes), [bytes]);
+        const mRaw = useMemo(() => safeBigIntFromHex(hex), [hex]);
+        const mModN = useMemo(() => ((mRaw % n) + n) % n, [mRaw, n]);
+
+        // SHA-256(message) then mod n (educational)
+        const [mHashModN, setMHashModN] = useState(0n);
+        const [hashHex, setHashHex] = useState("");
+
+        useEffect(() => {
+          let cancelled = false;
+
+          async function computeHash() {
+            try {
+              const digest = await crypto.subtle.digest("SHA-256", bytes);
+              const hBytes = new Uint8Array(digest);
+              const hHex = bytesToHex(hBytes);
+              const hInt = safeBigIntFromHex(hHex);
+              if (!cancelled) {
+                setHashHex(hHex);
+                setMHashModN(((hInt % n) + n) % n);
+              }
+            } catch {
+              if (!cancelled) {
+                setHashHex("");
+                setMHashModN(0n);
+              }
+            }
+          }
+
+          computeHash();
+          return () => {
+            cancelled = true;
+          };
+        }, [bytes, n]);
+
+        const mEffective = useMemo(() => {
+          if (encodingMode === "raw") return mRaw;
+          if (encodingMode === "modn") return mModN;
+          return mHashModN;
+        }, [encodingMode, mRaw, mModN, mHashModN]);
+
+        const mFits = mRaw < n;
+
+        // --- RSA encrypt/decrypt ---
+        const ciphertext = useMemo(() => modPow(mEffective, e, n), [
+          mEffective,
+          e,
+          n,
+        ]);
+        const decrypted = useMemo(() => modPow(ciphertext, d, n), [
+          ciphertext,
+          d,
+          n,
+        ]);
+
+        // --- small “proof” facts ---
+        const gcdEPhi = useMemo(() => gcd(e, phi), [e, phi]);
+        const dCheck = useMemo(() => (e * d) % phi, [e, d, phi]);
+        const invCheck = useMemo(() => modInv(e, phi), [e, phi]);
+
+        // --- Steps ---
+        const steps = [
+          {
+            title: "Threat Model",
+            desc: "Alice wants to send a secret to Bob over a public network while Eve listens.",
+          },
+          {
+            title: "Key Generation",
+            desc: "Bob chooses primes p, q; computes N, φ(N); chooses e; computes d = e^{-1} mod φ(N).",
+          },
+          {
+            title: "Public Key Broadcast",
+            desc: "Bob publishes (N, e). Everyone can see it.",
+          },
+          {
+            title: "Encoding",
+            desc: "Alice encodes text into UTF-8 bytes, then hex, then ONE integer M.",
+          },
+          {
+            title: "Textbook RSA Encryption",
+            desc: "Alice computes ciphertext C = M^e mod N (fast via square-and-multiply).",
+          },
+          {
+            title: "Public Network Transmission",
+            desc: "Ciphertext packet goes through the public network; Eve can copy it.",
+          },
+          {
+            title: "Decryption",
+            desc: "Bob computes M = C^d mod N.",
+          },
+          {
+            title: "Practical Notes",
+            desc: "This demo focuses on the core RSA math and the adversary view.",
+          },
+        ];
+
+        // ------------------------------
+        // Network measurement + dynamic height
+        // ------------------------------
+
+        const networkRef = useRef(null);
+        const [box, setBox] = useState({ w: 1, h: 1 });
+        const [netH, setNetH] = useState(630); // dynamic height
+
+        // Measure width/height for coordinate mapping
+        useEffect(() => {
+          const el = networkRef.current;
+          if (!el) return;
+
+          const measure = () => {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) setBox({ w: r.width, h: r.height });
+          };
+
+          measure();
+          const raf = requestAnimationFrame(measure);
+
+          let ro = null;
+          if (typeof ResizeObserver !== "undefined") {
+            ro = new ResizeObserver(() => measure());
+            ro.observe(el);
+          }
+
+          window.addEventListener("resize", measure);
+
+          return () => {
+            cancelAnimationFrame(raf);
+            window.removeEventListener("resize", measure);
+            if (ro) ro.disconnect();
+          };
+        }, []);
+
+        // Expand container height to fit absolutely-positioned nodes + notes
+        useEffect(() => {
+          const el = networkRef.current;
+          if (!el) return;
+
+          let raf = 0;
+
+          const measureBounds = () => {
+            const rootRect = el.getBoundingClientRect();
+            const nodes = el.querySelectorAll('[data-bounds="1"]');
+
+            let maxBottom = rootRect.bottom;
+
+            nodes.forEach((node) => {
+              const r = node.getBoundingClientRect();
+              if (r.bottom > maxBottom) maxBottom = r.bottom;
+            });
+
+            const needed = Math.ceil(maxBottom - rootRect.top + 28);
+            setNetH((prev) => {
+              const next = Math.max(630, needed);
+              return Math.abs(next - prev) >= 8 ? next : prev;
+            });
+          };
+
+          measureBounds();
+          raf = requestAnimationFrame(measureBounds);
+
+          window.addEventListener("resize", measureBounds);
+          return () => {
+            cancelAnimationFrame(raf);
+            window.removeEventListener("resize", measureBounds);
+          };
+        }, [step, message, encodingMode, box.w, box.h]);
+
+        // Node coordinates (inward to keep things inside)
+        const PTS = useMemo(
+          () => ({
+            alice: { x: 0.22, y: 0.33 },
+            bob: { x: 0.78, y: 0.33 },
+            eve: { x: 0.5, y: 0.86 },
+            router: { x: 0.5, y: 0.16 },
+          }),
+          []
+        );
+
+        const px = (pt) => {
+          const w = box.w || 1;
+          const h = box.h || 1;
+          const left = Math.max(0, Math.min(w, pt.x * w));
+          const top = Math.max(0, Math.min(h, pt.y * h));
+          return { left, top };
+        };
+
+        const Packet = ({ label, tone = "blue", path = [] }) => {
+          const tones = {
+            blue: "border-blue-300 bg-blue-50 text-blue-800",
+            green: "border-green-300 bg-green-50 text-green-800",
+            red: "border-red-300 bg-red-50 text-red-800",
+            purple: "border-purple-300 bg-purple-50 text-purple-800",
+          };
+
+          const keyframesX = path.map((p) => p.x * box.w);
+          const keyframesY = path.map((p) => p.y * box.h);
+
+          return (
+            <motion.div
+              className={`pointer-events-none absolute rounded-xl border px-3 py-1.5 text-xs font-semibold shadow-sm ${
+                tones[tone] || tones.blue
+              }`}
+              style={{ left: 0, top: 0 }}
+              transformTemplate={({ x, y, scale }) => {
+                const X = x ?? "0px";
+                const Y = y ?? "0px";
+                const S = scale ?? 1;
+                return `translate(-50%, -50%) translate3d(${X}, ${Y}, 0) scale(${S})`;
+              }}
+              initial={{
+                opacity: 0,
+                scale: 0.9,
+                x: keyframesX[0],
+                y: keyframesY[0],
+              }}
+              animate={{
+                opacity: [0, 1, 1, 0],
+                scale: [0.9, 1, 1, 0.95],
+                x: keyframesX,
+                y: keyframesY,
+              }}
+              transition={{
+                duration: 3.2,
+                times: [0, 0.15, 0.85, 1],
+                ease: "easeInOut",
+              }}
+            >
+              {label}
+            </motion.div>
+          );
+        };
+
+        const packetAnimations = useMemo(() => {
+          const packets = [];
+
+          if (step === 2) {
+            packets.push({
+              id: "pubkey-a",
+              tone: "purple",
+              label: "Pub(B): (N, e)",
+              path: [PTS.bob, PTS.router, PTS.alice],
+            });
+            packets.push({
+              id: "pubkey-e",
+              tone: "purple",
+              label: "Pub(B): (N, e)",
+              path: [PTS.bob, PTS.router, PTS.eve],
+            });
+          }
+
+          if (step === 5) {
+            packets.push({
+              id: "cipher-b",
+              tone: "blue",
+              label: "Ciphertext: C",
+              path: [PTS.alice, PTS.router, PTS.bob],
+            });
+            packets.push({
+              id: "cipher-e",
+              tone: "red",
+              label: "Copy of C (Eve)",
+              path: [PTS.router, { x: 0.5, y: 0.55 }, PTS.eve],
+            });
+          }
+
+          return packets;
+        }, [step, PTS]);
+
+        // ------------------------------
+        // Modals (robust click handling)
+        // ------------------------------
+
+        const ModalShell = ({ title, icon: Icon, onClose, children }) => (
+          <AnimatePresence>
+            <motion.div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) onClose();
+              }}
+            >
+              <motion.div
+                className="max-h-[90vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-white shadow-2xl"
+                initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.98 }}
+                transition={{ ease: "easeOut", duration: 0.18 }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between border-b border-gray-100 px-6 py-4">
+                  <div className="flex items-center gap-2">
+                    {Icon ? <Icon className="h-5 w-5 text-gray-700" /> : null}
+                    <div className="text-lg font-semibold text-gray-900">
+                      {title}
+                    </div>
+                  </div>
+                  <button
+                    onClick={onClose}
+                    className="rounded-lg px-2 py-1 text-2xl font-bold text-gray-500 hover:text-gray-800"
+                    aria-label="Close"
+                    type="button"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="px-6 py-5">{children}</div>
+              </motion.div>
+            </motion.div>
+          </AnimatePresence>
+        );
+
+        const PersonDetails = ({ person }) => {
+          if (!person) return null;
+
+          const isBob = person.name === "Bob";
+          const isAlice = person.name === "Alice";
+          const isEve = person.name === "Eve";
+
+          return (
+            <ModalShell
+              title={`${person.name}'s Knowledge`}
+              icon={User}
+              onClose={() => setSelectedPerson(null)}
+            >
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                {isBob && (
+                  <>
+                    <Card title="Public Key (Published)" icon={Key}>
+                      <div className="space-y-2">
+                        <Pill tone="purple">Everyone can see this</Pill>
+                        <Mono>
+                          <div>N = {n.toString()}</div>
+                          <div>e = {e.toString()}</div>
+                          <div className="mt-2 text-xs text-gray-600">
+                            Pub(B) = (N, e)
+                          </div>
+                        </Mono>
+                      </div>
+                    </Card>
+
+                    <Card title="Private Key (Secret)" icon={Lock}>
+                      <div className="space-y-2">
+                        <Pill tone="yellow">Only Bob knows this</Pill>
+                        <Mono>
+                          <div>d = {d.toString()}</div>
+                          <div className="mt-2 text-xs text-gray-600">
+                            Priv(B) = d
+                          </div>
+                        </Mono>
+                      </div>
+                    </Card>
+
+                    <Card title="Key Generation Math" icon={Sigma} className="md:col-span-2">
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        <div className="rounded-xl border border-purple-100 bg-purple-50 p-4">
+                          <div className="text-sm font-semibold text-purple-900">
+                            1) Choose primes
+                          </div>
+                          <Mono className="mt-2">
+                            <div>p = {p.toString()}</div>
+                            <div>q = {q.toString()}</div>
+                          </Mono>
+                        </div>
+
+                        <div className="rounded-xl border border-purple-100 bg-purple-50 p-4">
+                          <div className="text-sm font-semibold text-purple-900">
+                            2) Compute modulus
+                          </div>
+                          <Mono className="mt-2">
+                            <div>N = p·q</div>
+                            <div>N = {n.toString()}</div>
+                          </Mono>
+                        </div>
+
+                        <div className="rounded-xl border border-purple-100 bg-purple-50 p-4">
+                          <div className="text-sm font-semibold text-purple-900">
+                            3) Totient
+                          </div>
+                          <Mono className="mt-2">
+                            <div>φ(N) = (p−1)(q−1)</div>
+                            <div>φ(N) = {phi.toString()}</div>
+                          </Mono>
+                        </div>
+
+                        <div className="rounded-xl border border-purple-100 bg-purple-50 p-4">
+                          <div className="text-sm font-semibold text-purple-900">
+                            4) Choose e
+                          </div>
+                          <Mono className="mt-2">
+                            <div>e = {e.toString()}</div>
+                            <div>gcd(e, φ(N)) = {gcdEPhi.toString()}</div>
+                          </Mono>
+                        </div>
+
+                        <div className="rounded-xl border border-purple-100 bg-purple-50 p-4 md:col-span-2">
+                          <div className="text-sm font-semibold text-purple-900">
+                            5) Compute d (modular inverse)
+                          </div>
+                          <Mono className="mt-2">
+                            <div>d ≡ e⁻¹ (mod φ(N))</div>
+                            <div>d = {d.toString()}</div>
+                            <div className="mt-2">
+                              Check: (e·d) mod φ(N) = {dCheck.toString()}
+                            </div>
+                          </Mono>
+                          <div className="mt-2 text-xs text-gray-700">
+                            (Optional check) modInv(e, φ(N)) ={" "}
+                            {invCheck ? invCheck.toString() : "(none)"}
+                          </div>
+                        </div>
+                      </div>
+                    </Card>
+
+                    <Card title="Decryption (what Bob computes)" icon={Unlock} className="md:col-span-2">
+                      <Mono className="break-all">
+                        <div>C = {ciphertext.toString()}</div>
+                        <div>M = C^d mod N</div>
+                        <div>M = {decrypted.toString()}</div>
+                      </Mono>
+                    </Card>
+                  </>
+                )}
+
+                {isAlice && (
+                  <>
+                    <Card title="Bob’s Public Key" icon={Key}>
+                      <Mono>
+                        <div>N = {n.toString()}</div>
+                        <div>e = {e.toString()}</div>
+                      </Mono>
+                    </Card>
+
+                    <Card title="Encoding Pipeline" icon={Binary} className="md:col-span-2">
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Pill tone="purple">Text</Pill>
+                          <span className="text-gray-400">→</span>
+                          <Pill tone="purple">UTF-8 bytes</Pill>
+                          <span className="text-gray-400">→</span>
+                          <Pill tone="purple">HEX</Pill>
+                          <span className="text-gray-400">→</span>
+                          <Pill tone="purple">Integer M</Pill>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                          <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                            <div className="text-xs font-semibold text-gray-700">Text</div>
+                            <div className="mt-2 font-mono text-sm text-gray-900">
+                              "{message}"
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                            <div className="text-xs font-semibold text-gray-700">UTF-8 bytes</div>
+                            <div className="mt-2 font-mono text-xs text-gray-900 break-all">
+                              [{Array.from(bytes).join(", ")}]
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-gray-200 bg-gray-50 p-4 md:col-span-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-xs font-semibold text-gray-700">
+                                HEX representation
+                              </div>
+                              <Pill tone="gray">{bytes.length} bytes</Pill>
+                            </div>
+                            <div className="mt-2 font-mono text-xs text-gray-900 break-all">
+                              0x{groupHex(hex, 2)}
+                            </div>
+                            <div className="mt-2 text-xs text-gray-600">
+                              The entire hex string is interpreted as ONE base-16 integer.
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-purple-100 bg-purple-50 p-4 md:col-span-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-xs font-semibold text-purple-900">
+                                Integer M
+                              </div>
+                              <Pill tone={mFits ? "green" : "yellow"}>
+                                {mFits ? "M < N" : "M ≥ N"}
+                              </Pill>
+                            </div>
+
+                            <Mono className="mt-2 break-all">
+                              <div>M_raw = {mRaw.toString()}</div>
+                              <div className="mt-2 text-xs text-gray-700">
+                                In hex: {toHexBigInt(mRaw)}
+                              </div>
+                            </Mono>
+
+                            {!mFits ? (
+                              <div className="mt-3 rounded-xl border border-yellow-200 bg-yellow-50 p-3 text-xs text-yellow-900">
+                                If M_raw ≥ N, RSA works modulo N. For this demo, choose an effective representative in Z_N.
+                              </div>
+                            ) : null}
+
+                            <Divider />
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="text-xs font-semibold text-gray-700">
+                                Plaintext used for RSA:
+                              </div>
+                              <select
+                                value={encodingMode}
+                                onChange={(ev) => setEncodingMode(ev.target.value)}
+                                className="rounded-lg border border-gray-200 bg-white px-2 py-1 text-xs"
+                              >
+                                <option value="raw">Use M_raw</option>
+                                <option value="modn">Use M = M_raw mod N</option>
+                                <option value="hashmodn">Use M = SHA-256(message) mod N</option>
+                              </select>
+                            </div>
+
+                            <Mono className="mt-2 break-all">
+                              <div>M_effective = {mEffective.toString()}</div>
+                              <div className="mt-2 text-xs text-gray-700">
+                                In hex: {toHexBigInt(mEffective)}
+                              </div>
+                            </Mono>
+
+                            {encodingMode === "hashmodn" ? (
+                              <div className="mt-3 rounded-xl border border-gray-200 bg-white p-3">
+                                <div className="flex items-center justify-between">
+                                  <div className="flex items-center gap-2 text-xs font-semibold text-gray-800">
+                                    <Hash className="h-4 w-4" />
+                                    SHA-256(message)
+                                  </div>
+                                  <Pill tone="gray">32 bytes</Pill>
+                                </div>
+                                <div className="mt-2 font-mono text-xs text-gray-900 break-all">
+                                  0x{groupHex(hashHex, 2)}
+                                </div>
+                                <div className="mt-2 text-xs text-gray-600">
+                                  Then reduce mod N to get M_effective.
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    </Card>
+
+                    <Card title="Encryption" icon={Send} className="md:col-span-2">
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Pill tone="green">Core formula</Pill>
+                          <span className="font-mono text-sm text-gray-900">
+                            C = M^e mod N
+                          </span>
+                        </div>
+                        <Mono className="break-all">
+                          <div>C = {ciphertext.toString()}</div>
+                          <div className="mt-2 text-xs text-gray-700">
+                            C in hex: {toHexBigInt(ciphertext)}
+                          </div>
+                        </Mono>
+                        <div className="rounded-xl border border-green-100 bg-green-50 p-4">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2 text-sm font-semibold text-green-900">
+                              <Calculator className="h-4 w-4" />
+                              Efficient computation
+                            </div>
+                            <Pill tone="green">square-and-multiply</Pill>
+                          </div>
+                          <div className="mt-2 text-xs text-gray-700">
+                            Exponentiation uses repeated squaring; complexity is O(log e) modular multiplications.
+                          </div>
+                          <div className="mt-3 font-mono text-xs text-gray-900">
+                            e = {e.toString()} (binary length: {bitLength(e)} bits)
+                          </div>
+                        </div>
+                      </div>
+                    </Card>
+                  </>
+                )}
+
+                {isEve && (
+                  <>
+                    <Card title="Intercepted public information" icon={Network}>
+                      <Mono>
+                        <div>Pub(B) = (N, e)</div>
+                        <div>N = {n.toString()}</div>
+                        <div>e = {e.toString()}</div>
+                        {step >= 5 ? <div className="mt-2">C = {ciphertext.toString()}</div> : null}
+                      </Mono>
+                    </Card>
+
+                    <Card title="Why Eve is stuck" icon={Shield} className="md:col-span-2">
+                      <div className="space-y-3 text-sm text-gray-700">
+                        <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                          <div className="font-semibold text-gray-900">
+                            To decrypt, Eve would need d.
+                          </div>
+                          <div className="mt-1 text-xs">
+                            But d is defined by: d ≡ e⁻¹ (mod φ(N)). Without φ(N), computing d is not feasible.
+                          </div>
+                        </div>
+                        <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                          <div className="font-semibold text-gray-900">
+                            To get φ(N), she needs p and q.
+                          </div>
+                          <div className="mt-1 text-xs">
+                            And finding p, q from N requires factoring N = p·q.
+                          </div>
+                        </div>
+                      </div>
+                    </Card>
+                  </>
+                )}
+              </div>
+            </ModalShell>
+          );
+        };
+
+        const ConceptsModal = () => {
+          if (!showConcepts) return null;
+
+          return (
+            <ModalShell
+              title="RSA Concepts (Core Math)"
+              icon={Info}
+              onClose={() => setShowConcepts(false)}
+            >
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Card title="Modular arithmetic" icon={Sigma}>
+                  <div className="space-y-2 text-sm text-gray-700">
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">
+                      a ≡ r (mod n) ⇔ a and r have the same remainder modulo n
+                    </div>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">
+                      Example: 25 ≡ 1 (mod 12)
+                    </div>
+                    <div className="text-xs">
+                      RSA uses exponentiation in Z_n: encryption and decryption are modular powers.
+                    </div>
+                  </div>
+                </Card>
+
+                <Card title="Euler’s theorem (why RSA works)" icon={Shield}>
+                  <div className="space-y-2 text-sm text-gray-700">
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">
+                      If gcd(m, n) = 1 then m^{`{φ(n)}`} ≡ 1 (mod n)
+                    </div>
+                    <div className="text-xs">RSA chooses e, d such that e·d = 1 + k·φ(n). Then:</div>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">
+                      (m^e)^d = m^{`{e·d}`} = m^{`{1+k·φ(n)}`} ≡ m (mod n)
+                    </div>
+                  </div>
+                </Card>
+
+                <Card title="Modular inverse (how d is computed)" icon={Key}>
+                  <div className="space-y-2 text-sm text-gray-700">
+                    <div className="text-xs">Compute d = e^{-1} mod φ(n) with Extended Euclid:</div>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">
+                      Find x, y: e·x + φ(n)·y = gcd(e, φ(n))
+                    </div>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">
+                      Here: gcd(e, φ(n)) = {gcdEPhi.toString()} → inverse exists
+                    </div>
+                  </div>
+                </Card>
+
+                <Card title="Fast exponentiation" icon={Calculator}>
+                  <div className="space-y-2 text-sm text-gray-700">
+                    <div className="text-xs">Square-and-multiply reduces exponentiation to O(log e) steps:</div>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900 whitespace-pre-wrap">
+{`result = 1
+base = M mod N
+for each bit of e:
+  if bit = 1: result = (result * base) mod N
+  base = (base * base) mod N`}
+                    </div>
+                  </div>
+                </Card>
+
+                <Card title="Practical notes" icon={AlertCircle} className="md:col-span-2">
+                  <div className="space-y-3 text-sm text-gray-700">
+                    <div className="rounded-xl border border-red-200 bg-red-50 p-4">
+                      <div className="font-semibold text-red-900">Key sizes</div>
+                      <div className="mt-1 text-xs text-red-900">
+                        This demo uses a small modulus for readability. Practical RSA uses large key sizes (commonly 2048 bits or more).
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                      <div className="font-semibold text-gray-900">Encoding</div>
+                      <div className="mt-1 text-xs">
+                        We convert text → bytes → hex → one integer so you can see the “message is a number” idea precisely.
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+              </div>
+            </ModalShell>
+          );
+        };
+
+        // ------------------------------
+        // UI sections
+        // ------------------------------
+
+        const StepHeader = () => (
+          <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+              <div>
+                <div className="text-2xl font-semibold text-gray-900">
+                  RSA Interactive Simulator (Deep Dive)
+                </div>
+                <div className="mt-1 text-sm text-gray-600">
+                  Explore RSA with detailed encoding and a public-network visualization.
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Pill tone="yellow">Educational demo (not secure key size)</Pill>
+                  <Pill tone="blue">Text → UTF-8 → HEX → Integer</Pill>
+                  <Pill tone="purple">Packets broadcast over a public network</Pill>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href={YOUTUBE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700"
+                  title="Watch the RSA explanation video on YouTube"
+                >
+                  <Play className="h-4 w-4" />
+                  Watch on YouTube
+                </a>
+
+                <button
+                  type="button"
+                  onClick={() => setShowConcepts(true)}
+                  className="inline-flex items-center gap-2 rounded-xl bg-gray-900 px-4 py-2 text-sm font-semibold text-white hover:bg-black"
+                >
+                  <Info className="h-4 w-4" />
+                  Concepts
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowMathDetails((v) => !v)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-gray-200 bg-white px-4 py-2 text-sm font-semibold text-gray-900 hover:bg-gray-50"
+                >
+                  <Sigma className="h-4 w-4" />
+                  {showMathDetails ? "Hide" : "Show"} Math Panel
+                </button>
+              </div>
+
+            </div>
+          </div>
+        );
+
+        const ProgressBar = () => (
+          <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-gray-900">Progress</div>
+              <div className="text-xs text-gray-600">
+                Step {step + 1} of {steps.length}
+              </div>
+            </div>
+
+            <div className="mt-4">
+              <div className="flex items-center gap-2">
+                {steps.map((_, i) => (
+                  <div
+                    key={i}
+                    className={`h-2 flex-1 rounded-full ${
+                      i <= step ? "bg-blue-600" : "bg-gray-200"
+                    }`}
+                  />
+                ))}
+              </div>
+
+              <div className="mt-4">
+                <div className="text-lg font-semibold text-gray-900">
+                  {steps[step].title}
+                </div>
+                <div className="mt-1 text-sm text-gray-600">
+                  {steps[step].desc}
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStep((s) => Math.max(0, s - 1))}
+                  disabled={step === 0}
+                  className="rounded-xl bg-gray-100 px-4 py-2 text-sm font-semibold text-gray-900 hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Previous
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setStep((s) => Math.min(steps.length - 1, s + 1))}
+                  disabled={step === steps.length - 1}
+                  className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Next
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setStep(0)}
+                  className="ml-auto rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+
+        const MessagePanel = () => (
+          <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-gray-900">Message (plaintext)</div>
+              <Pill tone="gray">max 64 chars</Pill>
+            </div>
+
+            <div className="mt-3">
+              <input
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                maxLength={64}
+                className="w-full rounded-xl border border-gray-200 bg-white px-4 py-2 font-mono text-sm text-gray-900 outline-none focus:border-blue-500"
+                placeholder="Type your message…"
+              />
+
+              <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                  <div className="text-xs font-semibold text-gray-700">UTF-8 bytes</div>
+                  <div className="mt-2 font-mono text-xs text-gray-900 break-all">
+                    [{Array.from(bytes).join(", ")}]
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-gray-200 bg-gray-50 p-4 md:col-span-2">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-semibold text-gray-700">HEX</div>
+                    <Pill tone="gray">0x…</Pill>
+                  </div>
+                  <div className="mt-2 font-mono text-xs text-gray-900 break-all">
+                    0x{groupHex(hex, 2)}
+                  </div>
+                  <div className="mt-2 text-xs text-gray-600">
+                    Interpreted as ONE integer in base-16.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 rounded-xl border border-purple-100 bg-purple-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-purple-900">
+                  <Binary className="h-4 w-4" />
+                  Message integer
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill tone={mFits ? "green" : "yellow"}>
+                    {mFits ? "Fits in one RSA block" : "Too large for one block"}
+                  </Pill>
+                  <select
+                    value={encodingMode}
+                    onChange={(ev) => setEncodingMode(ev.target.value)}
+                    className="rounded-lg border border-purple-200 bg-white px-2 py-1 text-xs"
+                  >
+                    <option value="raw">Use M_raw</option>
+                    <option value="modn">Use M_raw mod N</option>
+                    <option value="hashmodn">Use SHA-256(message) mod N</option>
+                  </select>
+                </div>
+              </div>
+              <div className="mt-3 font-mono text-xs text-gray-900 break-all">
+                <div>M_raw = {mRaw.toString()}</div>
+                <div className="mt-2">M_effective = {mEffective.toString()}</div>
+              </div>
+              {!mFits && encodingMode === "raw" ? (
+                <div className="mt-3 text-xs text-yellow-900">
+                  Note: M_raw ≥ N. Choose “mod N” or “hash mod N” for a representative in Z_N.
+                </div>
+              ) : null}
+            </div>
+          </div>
+        );
+
+        const MathPanel = () => (
+          <AnimatePresence>
+            {showMathDetails ? (
+              <motion.div
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 8 }}
+                className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="text-sm font-semibold text-gray-900">Mathematical State</div>
+                  <Pill tone="gray">computed live</Pill>
+                </div>
+
+                <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+                      <Key className="h-4 w-4" />
+                      Key parameters
+                    </div>
+                    <Mono className="mt-3 break-all">
+                      <div>p = {p.toString()}</div>
+                      <div>q = {q.toString()}</div>
+                      <div>N = p·q = {n.toString()}</div>
+                      <div>φ(N) = (p−1)(q−1) = {phi.toString()}</div>
+                      <div>e = {e.toString()}</div>
+                      <div>d = {d.toString()}</div>
+                    </Mono>
+                    <div className="mt-2 text-xs text-gray-600">
+                      Bit-length of N: {bitLength(n)} bits
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+                      <Sigma className="h-4 w-4" />
+                      Validity checks
+                    </div>
+                    <Mono className="mt-3">
+                      <div>gcd(e, φ(N)) = {gcdEPhi.toString()}</div>
+                      <div>(e·d) mod φ(N) = {dCheck.toString()}</div>
+                    </Mono>
+
+                    <Divider />
+
+                    <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+                      <Unlock className="h-4 w-4" />
+                      Encryption / decryption
+                    </div>
+                    <Mono className="mt-3 break-all">
+                      <div>C = M^e mod N = {ciphertext.toString()}</div>
+                      <div>M = C^d mod N = {decrypted.toString()}</div>
+                    </Mono>
+                  </div>
+                </div>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        );
+
+        const ActorNode = ({
+          name,
+          role,
+          color,
+          onClick,
+          sideNote,
+          badge,
+          notePlacement = "bottom", // bottom | top
+        }) => {
+          const notePos =
+            notePlacement === "top"
+              ? "absolute left-1/2 bottom-full -translate-x-1/2 mb-3"
+              : "absolute left-1/2 top-full -translate-x-1/2 mt-3";
+
+          return (
+            <button
+              type="button"
+              data-bounds="1"
+              onClick={onClick}
+              className="group relative flex flex-col items-center"
+            >
+              <div
+                className={`flex h-20 w-20 items-center justify-center rounded-full text-2xl font-bold text-white shadow-sm transition-transform group-hover:scale-[1.03] ${color}`}
+              >
+                {name[0]}
+              </div>
+              <div className="mt-2 text-sm font-semibold text-gray-900">{name}</div>
+              <div className="text-xs text-gray-500">{role}</div>
+              {badge ? <div className="mt-2">{badge}</div> : null}
+
+              {sideNote ? (
+                <div
+                  data-bounds="1"
+                  className={`pointer-events-none ${notePos} z-10 w-56 rounded-xl border border-gray-200 bg-white/90 p-3 text-left shadow-sm backdrop-blur`}
+                >
+                  {sideNote}
+                </div>
+              ) : null}
+            </button>
+          );
+        };
+
+        const NetworkScene = () => {
+          const aliceNote = (
+            <div className="space-y-1 text-xs">
+              {step >= 3 ? (
+                <>
+                  <div className="font-mono text-gray-900">M_effective</div>
+                  <div className="font-mono text-gray-700 break-all">{mEffective.toString()}</div>
+                </>
+              ) : (
+                <div className="text-gray-600">Waiting…</div>
+              )}
+              {step >= 4 ? (
+                <>
+                  <div className="mt-2 font-mono text-gray-900">C</div>
+                  <div className="font-mono text-gray-700 break-all">{ciphertext.toString()}</div>
+                </>
+              ) : null}
+            </div>
+          );
+
+          const bobNote = (
+            <div className="space-y-1 text-xs">
+              {step >= 1 ? (
+                <>
+                  <div className="font-semibold text-gray-900">Public</div>
+                  <div className="font-mono text-gray-700 break-all">N={n.toString()}</div>
+                  <div className="font-mono text-gray-700">e={e.toString()}</div>
+                  <div className="mt-2 font-semibold text-gray-900">Private</div>
+                  <div className="font-mono text-gray-700 break-all">d={d.toString()}</div>
+                </>
+              ) : (
+                <div className="text-gray-600">Keys not generated yet</div>
+              )}
+              {step >= 6 ? (
+                <>
+                  <div className="mt-2 font-semibold text-gray-900">Recovered</div>
+                  <div className="font-mono text-gray-700 break-all">M={decrypted.toString()}</div>
+                </>
+              ) : null}
+            </div>
+          );
+
+          const eveNote = (
+            <div className="space-y-1 text-xs">
+              <div className="text-gray-700">Sees public traffic</div>
+              {step >= 2 ? <div className="font-mono text-gray-700">(N, e)</div> : null}
+              {step >= 5 ? (
+                <>
+                  <div className="mt-1 font-mono text-gray-900">C</div>
+                  <div className="font-mono text-gray-700 break-all">{ciphertext.toString()}</div>
+                  <div className="mt-2 text-red-700">Cannot compute d without factoring N</div>
+                </>
+              ) : null}
+            </div>
+          );
+
+          const routerNote = (
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center gap-2">
+                <Network className="h-4 w-4 text-gray-700" />
+                <div className="font-semibold text-gray-900">Public Network</div>
+              </div>
+              <div className="text-gray-600">Broadcast medium</div>
+              <div className="mt-2 text-gray-600">
+                Anything sent here can be copied by an eavesdropper.
+              </div>
+            </div>
+          );
+
+          const shouldShowPackets = step === 2 || step === 5;
+
+          return (
+            <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div className="text-sm font-semibold text-gray-900">
+                  Public-Network Visualization
+                </div>
+                <Pill tone="gray">click nodes for details</Pill>
+              </div>
+
+              {/* The network box expands to fit content */}
+              <div
+                ref={networkRef}
+                className="relative mt-4 min-h-[630px] rounded-2xl border border-gray-200 bg-gradient-to-b from-gray-50 to-white"
+                style={{ height: netH }}
+              >
+                {/* Router */}
+                <div
+                  className="absolute"
+                  style={{
+                    left: px(PTS.router).left,
+                    top: px(PTS.router).top,
+                    transform: "translate(-50%, -50%)",
+                  }}
+                  data-bounds="1"
+                >
+                  <div className="rounded-2xl border border-gray-200 bg-white px-4 py-3 shadow-sm">
+                    {routerNote}
+                  </div>
+                </div>
+
+                {/* Links (subtle) */}
+                <svg
+                  className="absolute inset-0 h-full w-full"
+                  aria-hidden="true"
+                >
+                  <line
+                    x1={PTS.alice.x * box.w}
+                    y1={PTS.alice.y * box.h}
+                    x2={PTS.router.x * box.w}
+                    y2={PTS.router.y * box.h}
+                    stroke="#D1D5DB"
+                    strokeWidth="2"
+                    strokeDasharray="6,6"
+                  />
+                  <line
+                    x1={PTS.bob.x * box.w}
+                    y1={PTS.bob.y * box.h}
+                    x2={PTS.router.x * box.w}
+                    y2={PTS.router.y * box.h}
+                    stroke="#D1D5DB"
+                    strokeWidth="2"
+                    strokeDasharray="6,6"
+                  />
+                  <line
+                    x1={PTS.eve.x * box.w}
+                    y1={PTS.eve.y * box.h}
+                    x2={PTS.router.x * box.w}
+                    y2={PTS.router.y * box.h}
+                    stroke="#FCA5A5"
+                    strokeWidth="2"
+                    strokeDasharray="6,6"
+                  />
+                </svg>
+
+                {/* Actors */}
+                <div
+                  className="absolute"
+                  style={{ ...px(PTS.alice), transform: "translate(-50%, -50%)" }}
+                >
+                  <ActorNode
+                    name="Alice"
+                    role="Sender"
+                    color="bg-teal-600"
+                    onClick={() => setSelectedPerson({ name: "Alice" })}
+                    sideNote={aliceNote}
+                    badge={
+                      step >= 4 ? <Pill tone="blue">computed C</Pill> : <Pill tone="gray">plaintext</Pill>
+                    }
+                    notePlacement="bottom"
+                  />
+                </div>
+
+                <div
+                  className="absolute"
+                  style={{ ...px(PTS.bob), transform: "translate(-50%, -50%)" }}
+                >
+                  <ActorNode
+                    name="Bob"
+                    role="Receiver"
+                    color="bg-teal-600"
+                    onClick={() => setSelectedPerson({ name: "Bob" })}
+                    sideNote={bobNote}
+                    badge={step >= 1 ? <Pill tone="purple">has keys</Pill> : <Pill tone="gray">no keys</Pill>}
+                    notePlacement="bottom"
+                  />
+                </div>
+
+                <div
+                  className="absolute"
+                  style={{ ...px(PTS.eve), transform: "translate(-50%, -50%)" }}
+                >
+                  <ActorNode
+                    name="Eve"
+                    role="Eavesdropper"
+                    color="bg-red-600"
+                    onClick={() => setSelectedPerson({ name: "Eve" })}
+                    sideNote={eveNote}
+                    badge={step >= 5 ? <Pill tone="red">copied C</Pill> : <Pill tone="gray">listening</Pill>}
+                    notePlacement="top"
+                  />
+                </div>
+
+                {/* Packets */}
+                <AnimatePresence>
+                  {shouldShowPackets ? (
+                    <>
+                      {packetAnimations.map((p) => (
+                        <Packet key={p.id} label={p.label} tone={p.tone} path={p.path} />
+                      ))}
+                    </>
+                  ) : null}
+                </AnimatePresence>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                  <div className="text-xs font-semibold text-gray-700">
+                    What is “public network” here?
+                  </div>
+                  <div className="mt-2 text-xs text-gray-600">
+                    Think of it as the internet: anything transmitted can be observed, copied, delayed, or replayed.
+                  </div>
+                </div>
+                <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                  <div className="text-xs font-semibold text-gray-700">
+                    What changes at each step?
+                  </div>
+                  <div className="mt-2 text-xs text-gray-600">
+                    Step 3: Bob broadcasts his public key. Step 6: Alice transmits ciphertext; Eve can copy it.
+                  </div>
+                </div>
+                <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                  <div className="text-xs font-semibold text-gray-700">
+                    What Eve cannot learn
+                  </div>
+                  <div className="mt-2 text-xs text-gray-600">
+                    Without factoring N (to get p, q and thus φ(N)), Eve cannot compute d efficiently.
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        };
+
+        const SummaryPanel = () => (
+          <div className="rounded-2xl border border-blue-200 bg-blue-50 p-5">
+            <div className="flex items-start gap-3">
+              <Info className="mt-0.5 h-5 w-5 text-blue-700" />
+              <div>
+                <div className="text-sm font-semibold text-blue-900">How to use</div>
+                <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-blue-900">
+                  <li>Use Next/Previous to step through the protocol.</li>
+                  <li>Click Alice, Bob, or Eve to see what each party knows.</li>
+                  <li>Type any message; you’ll see UTF-8 bytes, HEX, and the integer M.</li>
+                  <li>If M_raw ≥ N, switch encoding mode to “mod N” or “hash mod N”.</li>
+                  <li>Open Concepts for the core math behind RSA.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        );
+
+        const StepNotes = () => (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <Card title="Current step notes" icon={Info}>
+              <div className="space-y-2 text-sm text-gray-700">
+                {step === 0 ? (
+                  <>
+                    <div>
+                      Eve can observe all network traffic. RSA lets Alice send a value that only Bob (with d) can invert.
+                    </div>
+                    <div className="text-xs text-gray-600">
+                      This app focuses on the cryptographic core and the “who knows what” view.
+                    </div>
+                  </>
+                ) : null}
+
+                {step === 1 ? (
+                  <>
+                    <div>Bob generates keys:</div>
+                    <ul className="list-disc space-y-1 pl-5">
+                      <li>Pick primes p, q</li>
+                      <li>N = p·q</li>
+                      <li>φ(N) = (p−1)(q−1)</li>
+                      <li>Choose e with gcd(e, φ(N)) = 1</li>
+                      <li>Compute d = e⁻¹ mod φ(N)</li>
+                    </ul>
+                  </>
+                ) : null}
+
+                {step === 2 ? (
+                  <>
+                    <div>
+                      Bob publishes (N, e). The network treats it as a broadcast: Alice and Eve both learn the same public key.
+                    </div>
+                    <div className="text-xs text-gray-600">
+                      The private key d is never transmitted.
+                    </div>
+                  </>
+                ) : null}
+
+                {step === 3 ? (
+                  <>
+                    <div>Encoding is a separate layer from RSA’s math.</div>
+                    <div className="text-xs text-gray-600">
+                      Here: bytes → hex → one integer. We show M_raw and (if needed) an effective representative in Z_N.
+                    </div>
+                  </>
+                ) : null}
+
+                {step === 4 ? (
+                  <>
+                    <div>Alice computes ciphertext:</div>
+                    <div className="mt-2 rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900 break-all">
+                      C = M^e mod N = {ciphertext.toString()}
+                    </div>
+                  </>
+                ) : null}
+
+                {step === 5 ? (
+                  <>
+                    <div>
+                      Ciphertext is transmitted through a public network. Eve can copy C, but she cannot invert it without d.
+                    </div>
+                  </>
+                ) : null}
+
+                {step === 6 ? (
+                  <>
+                    <div>Bob decrypts:</div>
+                    <div className="mt-2 rounded-xl border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900 break-all">
+                      M = C^d mod N = {decrypted.toString()}
+                    </div>
+                  </>
+                ) : null}
+
+                {step === 7 ? (
+                  <>
+                    <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                      <div className="font-semibold text-gray-900">What to learn from this demo</div>
+                      <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-gray-700">
+                        <li>Key math: inverse modulo φ(N)</li>
+                        <li>Core operation: exponentiation mod N</li>
+                        <li>Adversary view: public key + ciphertext is not enough</li>
+                      </ul>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            </Card>
+
+            <Card title="At-a-glance values" icon={Binary}>
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill tone="purple">M_raw</Pill>
+                  <div className="font-mono text-xs text-gray-900 break-all">{mRaw.toString()}</div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill tone="purple">M_effective</Pill>
+                  <div className="font-mono text-xs text-gray-900 break-all">{mEffective.toString()}</div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill tone="blue">C</Pill>
+                  <div className="font-mono text-xs text-gray-900 break-all">{ciphertext.toString()}</div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill tone="green">Decrypted</Pill>
+                  <div className="font-mono text-xs text-gray-900 break-all">{decrypted.toString()}</div>
+                </div>
+                <Divider />
+                <div className="text-xs text-gray-600">
+                  This is a teaching simulator focusing on arithmetic correctness and visibility of intermediate values.
+                </div>
+              </div>
+            </Card>
+          </div>
+        );
+
+        return (
+          <div className="min-h-screen bg-gradient-to-br from-gray-50 to-blue-50 p-4">
+            <div className="mx-auto flex max-w-6xl flex-col gap-5">
+              <StepHeader />
+              <ProgressBar />
+              <MessagePanel />
+              <MathPanel />
+              <NetworkScene />
+              <StepNotes />
+              <SummaryPanel />
+            </div>
+
+            <PersonDetails person={selectedPerson} />
+            <ConceptsModal />
+          </div>
+        );
+      };
+
+      createRoot(document.getElementById("root")).render(<RSAEducationApp />);
+    </script>
+  </body>
+</html>
